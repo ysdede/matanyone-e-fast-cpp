@@ -289,7 +289,7 @@ class TrtEngine
 {
 public:
     std::string name;
-    std::shared_ptr<nvinfer1::ICudaEngine> engine;
+    std::unique_ptr<nvinfer1::ICudaEngine> engine;
     std::unique_ptr<nvinfer1::IExecutionContext> context;
     std::vector<TensorInfo> inputs;
     std::vector<TensorInfo> outputs;
@@ -297,24 +297,33 @@ public:
     std::unordered_map<std::string, DeviceBuffer> ownedOutputs;
     bool enableCudaGraph = true;
 
-    bool initFromEngine(std::shared_ptr<nvinfer1::ICudaEngine> eng, const std::string& engName, bool useGraph)
+    bool load(nvinfer1::IRuntime* rt, const std::filesystem::path& path, bool useGraph)
     {
-        name = engName;
+        name = path.stem().string();
         enableCudaGraph = useGraph;
-        engine = std::move(eng);
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (!ifs)
+        {
+            setError("Missing engine file: " + path.string());
+            return false;
+        }
+        size_t sz = static_cast<size_t>(ifs.tellg());
+        ifs.seekg(0);
+        std::vector<char> blob(sz);
+        ifs.read(blob.data(), static_cast<std::streamsize>(sz));
+
+        engine.reset(rt->deserializeCudaEngine(blob.data(), sz));
+        if (!engine)
+        {
+            setError("Failed to deserialize TensorRT engine: " + path.string());
+            return false;
+        }
         context.reset(engine->createExecutionContext());
         if (!context)
         {
             setError("Failed to create execution context: " + name);
             return false;
         }
-
-        inputs.clear();
-        outputs.clear();
-        allTensors.clear();
-        ownedOutputs.clear();
-        mSeenCount.clear();
-        mGraphs.clear();
 
         int nbIo = engine->getNbIOTensors();
         for (int i = 0; i < nbIo; ++i)
@@ -342,33 +351,6 @@ public:
             }
         }
         return true;
-    }
-
-    bool load(nvinfer1::IRuntime* rt, const std::filesystem::path& path, bool useGraph)
-    {
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-        if (!ifs)
-        {
-            setError("Missing engine file: " + path.string());
-            return false;
-        }
-        size_t sz = static_cast<size_t>(ifs.tellg());
-        ifs.seekg(0);
-        std::vector<char> blob(sz);
-        ifs.read(blob.data(), static_cast<std::streamsize>(sz));
-
-        std::shared_ptr<nvinfer1::ICudaEngine> eng(rt->deserializeCudaEngine(blob.data(), sz));
-        if (!eng)
-        {
-            setError("Failed to deserialize TensorRT engine: " + path.string());
-            return false;
-        }
-        return initFromEngine(std::move(eng), path.stem().string(), useGraph);
-    }
-
-    bool initTwin(const TrtEngine& shared)
-    {
-        return initFromEngine(shared.engine, shared.name + "_twin", shared.enableCudaGraph);
     }
 
     void* outputPtr(const std::string& tname) const
@@ -643,14 +625,10 @@ struct MaeSession
     PluginApi pluginApi;
     std::unique_ptr<nvinfer1::IRuntime> runtime;
 
-    TrtEngine enc[2];
-    TrtEngine read, dec, maskEnc, memorize, deepUpdate;
-    bool lookaheadEnabled = false;
-    int activeEncIdx = 0;
-    int preparedSlot = -1;
+    TrtEngine enc, read, dec, maskEnc, memorize, deepUpdate;
 
     // Persistent GPU state buffers
-    DeviceBuffer imageBuf[2];       // [1, 3, height, width] uint8 planar (slot 1 used when lookaheadEnabled)
+    DeviceBuffer imageBuf;          // [1, 3, height, width] uint8 planar
     DeviceBuffer paddedMaskBuf;     // [1, 1, H, W] FP32
     DeviceBuffer firstFrameAlpha;   // [1, 16, H/2, W/2] FP16 HWC8
     DeviceBuffer objMemBuf;         // [1, Q, C+1] FP32
@@ -675,21 +653,8 @@ struct MaeSession
     cudaEvent_t sideBefore = nullptr;
     cudaEvent_t sideAfter = nullptr;
 
-    // Optional lookahead stream for overlapping encode(t+1) with mask_encode(t)/memorize(t)
-    cudaStream_t lookaheadStream = nullptr;
-    cudaEvent_t aheadDone[2] = {nullptr, nullptr};
-    cudaEvent_t slotFree[2] = {nullptr, nullptr};
-    cudaEvent_t prepInputReady = nullptr;
-
     ~MaeSession()
     {
-        if (prepInputReady) cudaEventDestroy(prepInputReady);
-        for (int i = 0; i < 2; ++i)
-        {
-            if (slotFree[i]) cudaEventDestroy(slotFree[i]);
-            if (aheadDone[i]) cudaEventDestroy(aheadDone[i]);
-        }
-        if (lookaheadStream) cudaStreamDestroy(lookaheadStream);
         if (sideAfter) cudaEventDestroy(sideAfter);
         if (sideBefore) cudaEventDestroy(sideBefore);
         if (sideStream) cudaStreamDestroy(sideStream);
@@ -739,37 +704,36 @@ struct MaeSession
         cudaMemcpyAsync(memKeepBuf.ptr, &keep, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
     }
 
-    // Helper: split active encoder's stacked uncert_block / key_block outputs by contiguous channel offset
+    // Helper: split encode's stacked uncert_block / key_block outputs by contiguous channel offset
     void* encodeFeature(const std::string& name) const
     {
-        const TrtEngine& e = enc[activeEncIdx];
-        if (void* direct = e.outputPtr(name)) return direct;
+        if (void* direct = enc.outputPtr(name)) return direct;
         size_t hw = static_cast<size_t>(geo.h()) * geo.w();
         size_t elem = 2; // FP16
-        if (name == "uncert_cur") return e.outputPtr("uncert_block");
-        if (name == "uncert_next") return static_cast<uint8_t*>(e.outputPtr("uncert_block")) + geo.uncertDim * hw * elem;
-        if (name == "key") return e.outputPtr("key_block");
-        if (name == "selection_logits") return static_cast<uint8_t*>(e.outputPtr("key_block")) + geo.keyDim * hw * elem;
-        if (name == "shrink_root") return static_cast<uint8_t*>(e.outputPtr("key_block")) + (2 * geo.keyDim) * hw * elem;
+        if (name == "uncert_cur") return enc.outputPtr("uncert_block");
+        if (name == "uncert_next") return static_cast<uint8_t*>(enc.outputPtr("uncert_block")) + geo.uncertDim * hw * elem;
+        if (name == "key") return enc.outputPtr("key_block");
+        if (name == "selection_logits") return static_cast<uint8_t*>(enc.outputPtr("key_block")) + geo.keyDim * hw * elem;
+        if (name == "shrink_root") return static_cast<uint8_t*>(enc.outputPtr("key_block")) + (2 * geo.keyDim) * hw * elem;
         return nullptr;
     }
 
-    int loadRgbToSlot(int slot, const void* image_dev, MaeImageLayout layout, cudaStream_t stream)
+    int loadRgb(const void* image_dev, MaeImageLayout layout, cudaStream_t stream)
     {
         pluginApi.setImageLayout(0);
         if (layout == MAE_LAYOUT_PLANAR_RGB)
         {
-            cudaMemcpyAsync(imageBuf[slot].ptr, image_dev, imageBuf[slot].bytes, cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(imageBuf.ptr, image_dev, imageBuf.bytes, cudaMemcpyDeviceToDevice, stream);
             return 0;
         }
         int bgra = (layout == MAE_LAYOUT_BGRA8) ? 1 : 0;
         int rc = pluginApi.unpackRgba(static_cast<const uint8_t*>(image_dev), geo.height, geo.width,
-            bgra, static_cast<uint8_t*>(imageBuf[slot].ptr), stream);
+            bgra, static_cast<uint8_t*>(imageBuf.ptr), stream);
         if (rc != 0) return fail("maeUnpackRgba failed", rc);
         return 0;
     }
 
-    int loadNv12ToSlot(int slot, const uint8_t* y_dev, int64_t y_stride,
+    int loadNv12(const uint8_t* y_dev, int64_t y_stride,
         const uint8_t* uv_dev, int64_t uv_stride, MaeYuvColorSpace cs, cudaStream_t stream)
     {
         if (!pluginApi.yuvToRgb) return fail("Plugin library does not export maeYuvToRgb");
@@ -784,7 +748,7 @@ struct MaeSession
         args.uvStep = 2;
         args.height = geo.height;
         args.width = geo.width;
-        args.rgb = static_cast<uint8_t*>(imageBuf[slot].ptr);
+        args.rgb = static_cast<uint8_t*>(imageBuf.ptr);
         fillYuvMatrix(cs, args);
         int rc = pluginApi.yuvToRgb(&args, stream);
         if (rc != 0) return fail("maeYuvToRgb failed", rc);
@@ -906,7 +870,6 @@ MAE_API MaeConfig maeDefaultConfig(void)
     cfg.device_id = 0;
     cfg.enable_cuda_graph = 1;
     cfg.obj_mem_window = 200;
-    cfg.enable_lookahead = 0;
     return cfg;
 }
 
@@ -995,12 +958,7 @@ MAE_API MaeSession* maeCreateSession(const char* model_dir, const char* plugin_l
 
     std::filesystem::path ed = mdir / "engines";
     bool useG = (c.enable_cuda_graph != 0);
-    s->lookaheadEnabled = (c.enable_lookahead != 0);
-    if (!s->enc[0].load(s->runtime.get(), ed / "encode.engine", useG)) return nullptr;
-    if (s->lookaheadEnabled)
-    {
-        if (!s->enc[1].initTwin(s->enc[0])) return nullptr;
-    }
+    if (!s->enc.load(s->runtime.get(), ed / "encode.engine", useG)) return nullptr;
     if (!s->read.load(s->runtime.get(), ed / "read.engine", useG)) return nullptr;
     if (!s->dec.load(s->runtime.get(), ed / "decode.engine", useG)) return nullptr;
     if (!s->maskEnc.load(s->runtime.get(), ed / "mask_encode.engine", useG)) return nullptr;
@@ -1018,9 +976,7 @@ MAE_API MaeSession* maeCreateSession(const char* model_dir, const char* plugin_l
         return dst.alloc(it->second.bytes);
     };
 
-    const size_t imgBytes = static_cast<size_t>(3) * s->geo.height * s->geo.width;
-    if (!s->imageBuf[0].alloc(imgBytes)) return nullptr;
-    if (s->lookaheadEnabled && !s->imageBuf[1].alloc(imgBytes)) return nullptr;
+    if (!s->imageBuf.alloc(static_cast<size_t>(3) * s->geo.height * s->geo.width)) return nullptr;
     if (!s->paddedMaskBuf.alloc(static_cast<size_t>(s->geo.H()) * s->geo.W() * sizeof(float))) return nullptr;
     if (!allocFrom(s->firstFrameAlpha, s->maskEnc, "frame_alpha")) return nullptr;
     if (!allocFrom(s->objMemBuf, s->memorize, "obj_mem")) return nullptr;
@@ -1070,16 +1026,6 @@ MAE_API MaeSession* maeCreateSession(const char* model_dir, const char* plugin_l
     cudaStreamCreateWithFlags(&s->sideStream, cudaStreamNonBlocking);
     cudaEventCreateWithFlags(&s->sideBefore, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&s->sideAfter, cudaEventDisableTiming);
-    if (s->lookaheadEnabled)
-    {
-        cudaStreamCreateWithFlags(&s->lookaheadStream, cudaStreamNonBlocking);
-        cudaEventCreateWithFlags(&s->prepInputReady, cudaEventDisableTiming);
-        for (int i = 0; i < 2; ++i)
-        {
-            cudaEventCreateWithFlags(&s->aheadDone[i], cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&s->slotFree[i], cudaEventDisableTiming);
-        }
-    }
 
     return s.release();
 }
@@ -1099,24 +1045,22 @@ MAE_API int maeGetDimensions(const MaeSession* s, int* width, int* height,
     return 0;
 }
 
-static int startFromSlot0(MaeSession* s, const float* mask_hw_dev, int n_warmup,
+static int startFromImageBuf(MaeSession* s, const float* mask_hw_dev, int n_warmup,
     float* out_alpha_hw_dev, cudaStream_t stream)
 {
-    s->activeEncIdx = 0;
-    s->preparedSlot = -1;
     s->sensoryIdx = 0;
     s->mask16Idx = 0;
     cudaMemsetAsync(s->sensoryBuf[0].ptr, 0, s->sensoryBuf[0].bytes, stream);
     cudaMemsetAsync(s->sensoryHalfBuf[0].ptr, 0, s->sensoryHalfBuf[0].bytes, stream);
 
-    if (!s->enc[0].execute(stream, {{"image", s->imageBuf[0].ptr}})) return -1;
+    if (!s->enc.execute(stream, {{"image", s->imageBuf.ptr}})) return -1;
 
     if (mae_rt::padAndPoolMask(mask_hw_dev, s->geo.height, s->geo.width, s->geo.H(), s->geo.W(),
             s->geo.padTop(), s->geo.padLeft(),
             static_cast<float*>(s->paddedMaskBuf.ptr), s->mask16Buf[0].ptr, stream) != 0)
         return fail("padAndPoolMask failed");
 
-    if (mae_rt::firstFrameBlocks(static_cast<const uint8_t*>(s->imageBuf[0].ptr),
+    if (mae_rt::firstFrameBlocks(static_cast<const uint8_t*>(s->imageBuf.ptr),
             static_cast<const float*>(s->paddedMaskBuf.ptr),
             s->geo.height, s->geo.width, s->geo.H(), s->geo.W(), s->geo.padTop(), s->geo.padLeft(),
             s->geo.pixelMean, s->geo.pixelStd, s->firstFrameAlpha.ptr, stream) != 0)
@@ -1130,18 +1074,13 @@ static int startFromSlot0(MaeSession* s, const float* mask_hw_dev, int n_warmup,
 
     for (int i = 0; i <= n_warmup; ++i)
     {
-        if (!s->runDecode(s->imageBuf[0].ptr, s->maskEnc.outputPtr("msk_value"), stream)) return -1;
+        if (!s->runDecode(s->imageBuf.ptr, s->maskEnc.outputPtr("msk_value"), stream)) return -1;
         if (!s->runEncodeMask(s->dec.outputPtr("frame_alpha"), s->dec.outputPtr("mask"), true, stream)) return -1;
         if (!s->runMemorize(true, stream)) return -1;
     }
 
     cudaMemcpyAsync(s->lastUncertBuf.ptr, s->encodeFeature("uncert_next"), s->lastUncertBuf.bytes,
         cudaMemcpyDeviceToDevice, stream);
-    if (s->lookaheadEnabled)
-    {
-        cudaEventRecord(s->slotFree[0], stream);
-        cudaEventRecord(s->slotFree[1], stream);
-    }
     s->started = true;
 
     if (out_alpha_hw_dev)
@@ -1158,8 +1097,8 @@ MAE_API int maeStart(MaeSession* s, const void* image_dev, const float* mask_hw_
 {
     if (!s || !image_dev || !mask_hw_dev) return fail("Invalid NULL argument to maeStart");
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    if (s->loadRgbToSlot(0, image_dev, layout, stream) != 0) return -1;
-    return startFromSlot0(s, mask_hw_dev, n_warmup, out_alpha_hw_dev, stream);
+    if (s->loadRgb(image_dev, layout, stream) != 0) return -1;
+    return startFromImageBuf(s, mask_hw_dev, n_warmup, out_alpha_hw_dev, stream);
 }
 
 MAE_API int maeStartNv12(MaeSession* s, const uint8_t* y_dev, int64_t y_stride,
@@ -1168,59 +1107,17 @@ MAE_API int maeStartNv12(MaeSession* s, const uint8_t* y_dev, int64_t y_stride,
 {
     if (!s || !y_dev || !uv_dev || !mask_hw_dev) return fail("Invalid NULL argument to maeStartNv12");
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    if (s->loadNv12ToSlot(0, y_dev, y_stride, uv_dev, uv_stride, color_space, stream) != 0) return -1;
-    return startFromSlot0(s, mask_hw_dev, n_warmup, out_alpha_hw_dev, stream);
+    if (s->loadNv12(y_dev, y_stride, uv_dev, uv_stride, color_space, stream) != 0) return -1;
+    return startFromImageBuf(s, mask_hw_dev, n_warmup, out_alpha_hw_dev, stream);
 }
 
-MAE_API int maePrepare(MaeSession* s, const void* image_dev, MaeImageLayout layout, void* producer_stream)
-{
-    if (!s || !image_dev) return fail("Invalid NULL argument to maePrepare");
-    if (!s->lookaheadEnabled) return fail("maePrepare requires cfg.enable_lookahead = 1");
-    if (!s->started) return fail("maeStart() must be called before maePrepare()");
-    if (s->preparedSlot >= 0) return fail("a frame is already prepared; call maeStep(NULL) before maePrepare()");
-
-    int slot = 1 - s->activeEncIdx;
-    if (producer_stream)
-    {
-        cudaEventRecord(s->prepInputReady, static_cast<cudaStream_t>(producer_stream));
-        cudaStreamWaitEvent(s->lookaheadStream, s->prepInputReady, 0);
-    }
-    cudaStreamWaitEvent(s->lookaheadStream, s->slotFree[slot], 0);
-    if (s->loadRgbToSlot(slot, image_dev, layout, s->lookaheadStream) != 0) return -1;
-    if (!s->enc[slot].execute(s->lookaheadStream, {{"image", s->imageBuf[slot].ptr}})) return -1;
-    cudaEventRecord(s->aheadDone[slot], s->lookaheadStream);
-    s->preparedSlot = slot;
-    return 0;
-}
-
-MAE_API int maePrepareNv12(MaeSession* s, const uint8_t* y_dev, int64_t y_stride,
-    const uint8_t* uv_dev, int64_t uv_stride, MaeYuvColorSpace color_space, void* producer_stream)
-{
-    if (!s || !y_dev || !uv_dev) return fail("Invalid NULL argument to maePrepareNv12");
-    if (!s->lookaheadEnabled) return fail("maePrepareNv12 requires cfg.enable_lookahead = 1");
-    if (!s->started) return fail("maeStart() must be called before maePrepareNv12()");
-    if (s->preparedSlot >= 0) return fail("a frame is already prepared; call maeStep(NULL) before maePrepareNv12()");
-
-    int slot = 1 - s->activeEncIdx;
-    if (producer_stream)
-    {
-        cudaEventRecord(s->prepInputReady, static_cast<cudaStream_t>(producer_stream));
-        cudaStreamWaitEvent(s->lookaheadStream, s->prepInputReady, 0);
-    }
-    cudaStreamWaitEvent(s->lookaheadStream, s->slotFree[slot], 0);
-    if (s->loadNv12ToSlot(slot, y_dev, y_stride, uv_dev, uv_stride, color_space, s->lookaheadStream) != 0) return -1;
-    if (!s->enc[slot].execute(s->lookaheadStream, {{"image", s->imageBuf[slot].ptr}})) return -1;
-    cudaEventRecord(s->aheadDone[slot], s->lookaheadStream);
-    s->preparedSlot = slot;
-    return 0;
-}
-
-static int runStepFromEncodedSlot(MaeSession* s, int slot,
+static int runStepFromImageBuf(MaeSession* s,
     float* out_alpha_hw_dev, const void* rgba_hi_dev, int out_h, int out_w, float eps,
     float* out_alpha_hi_dev, void* alpha_ready_event, cudaStream_t stream)
 {
-    s->activeEncIdx = slot;
-    void* imgPtr = s->imageBuf[slot].ptr;
+    s->ti += 1;
+    void* imgPtr = s->imageBuf.ptr;
+    if (!s->enc.execute(stream, {{"image", imgPtr}})) return -1;
 
     std::unordered_map<std::string, void*> readIn = {
         {"key", s->encodeFeature("key")},
@@ -1265,7 +1162,6 @@ static int runStepFromEncodedSlot(MaeSession* s, int slot,
     if (alpha_ready_event)
         cudaEventRecord(static_cast<cudaEvent_t>(alpha_ready_event), stream);
 
-    // Post-alpha recurrent updates (downstream consumer can already composite while this runs)
     if (!s->runEncodeMask(s->dec.outputPtr("frame_alpha"), s->dec.outputPtr("mask"), true, stream)) return -1;
     if (s->ti - s->lastMemTi >= s->geo.memEvery)
     {
@@ -1273,55 +1169,28 @@ static int runStepFromEncodedSlot(MaeSession* s, int slot,
     }
     cudaMemcpyAsync(s->lastUncertBuf.ptr, s->encodeFeature("uncert_next"), s->lastUncertBuf.bytes,
         cudaMemcpyDeviceToDevice, stream);
-
-    if (s->lookaheadEnabled)
-        cudaEventRecord(s->slotFree[slot], stream);
     return 0;
 }
 
-static int runStepInternal(MaeSession* s, const void* image_dev, MaeImageLayout layout,
-    float* out_alpha_hw_dev, const void* rgba_hi_dev, int out_h, int out_w, float eps,
-    float* out_alpha_hi_dev, void* alpha_ready_event, void* cuda_stream)
-{
-    if (!s) return fail("Invalid NULL session in maeStep");
-    if (!s->started) return fail("maeStart() must be called before maeStep()");
-    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    s->ti += 1;
-
-    int slot = 0;
-    if (image_dev == nullptr)
-    {
-        if (s->preparedSlot < 0)
-            return fail("maeStep(NULL) requires a preceding maePrepare*() call");
-        slot = s->preparedSlot;
-        s->preparedSlot = -1;
-        cudaStreamWaitEvent(stream, s->aheadDone[slot], 0);
-    }
-    else
-    {
-        if (s->preparedSlot >= 0)
-            return fail("a frame was prepared with maePrepare*(); pass image_dev=NULL to consume it");
-        slot = 0;
-        if (s->loadRgbToSlot(slot, image_dev, layout, stream) != 0) return -1;
-        if (!s->enc[slot].execute(stream, {{"image", s->imageBuf[slot].ptr}})) return -1;
-    }
-    return runStepFromEncodedSlot(s, slot, out_alpha_hw_dev, rgba_hi_dev, out_h, out_w, eps,
-        out_alpha_hi_dev, alpha_ready_event, stream);
-}
-
-MAE_API int maeStep(MaeSession* session, const void* image_dev, MaeImageLayout layout,
+MAE_API int maeStep(MaeSession* s, const void* image_dev, MaeImageLayout layout,
     float* out_alpha_hw_dev, void* alpha_ready_event, void* cuda_stream)
 {
-    return runStepInternal(session, image_dev, layout, out_alpha_hw_dev,
-        nullptr, 0, 0, 0.0f, nullptr, alpha_ready_event, cuda_stream);
+    if (!s || !image_dev) return fail("Invalid NULL argument to maeStep");
+    if (!s->started) return fail("maeStart() must be called before maeStep()");
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    if (s->loadRgb(image_dev, layout, stream) != 0) return -1;
+    return runStepFromImageBuf(s, out_alpha_hw_dev, nullptr, 0, 0, 0.0f, nullptr, alpha_ready_event, stream);
 }
 
-MAE_API int maeStepGuided(MaeSession* session, const void* image_lo_dev, MaeImageLayout layout_lo,
+MAE_API int maeStepGuided(MaeSession* s, const void* image_lo_dev, MaeImageLayout layout_lo,
     const void* rgba_hi_dev, int out_h, int out_w, float eps,
     float* out_alpha_hi_dev, void* alpha_ready_event, void* cuda_stream)
 {
-    return runStepInternal(session, image_lo_dev, layout_lo, nullptr,
-        rgba_hi_dev, out_h, out_w, eps, out_alpha_hi_dev, alpha_ready_event, cuda_stream);
+    if (!s || !image_lo_dev) return fail("Invalid NULL argument to maeStepGuided");
+    if (!s->started) return fail("maeStart() must be called before maeStepGuided()");
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    if (s->loadRgb(image_lo_dev, layout_lo, stream) != 0) return -1;
+    return runStepFromImageBuf(s, nullptr, rgba_hi_dev, out_h, out_w, eps, out_alpha_hi_dev, alpha_ready_event, stream);
 }
 
 MAE_API int maeStepNv12(MaeSession* s, const uint8_t* y_dev, int64_t y_stride,
@@ -1330,12 +1199,9 @@ MAE_API int maeStepNv12(MaeSession* s, const uint8_t* y_dev, int64_t y_stride,
 {
     if (!s || !y_dev || !uv_dev) return fail("Invalid NULL argument to maeStepNv12");
     if (!s->started) return fail("maeStart() must be called before maeStepNv12()");
-    if (s->preparedSlot >= 0) return fail("a frame was prepared; call maeStep(NULL) to consume it");
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    s->ti += 1;
-    if (s->loadNv12ToSlot(0, y_dev, y_stride, uv_dev, uv_stride, color_space, stream) != 0) return -1;
-    if (!s->enc[0].execute(stream, {{"image", s->imageBuf[0].ptr}})) return -1;
-    return runStepFromEncodedSlot(s, 0, out_alpha_hw_dev, nullptr, 0, 0, 0.0f, nullptr, alpha_ready_event, stream);
+    if (s->loadNv12(y_dev, y_stride, uv_dev, uv_stride, color_space, stream) != 0) return -1;
+    return runStepFromImageBuf(s, out_alpha_hw_dev, nullptr, 0, 0, 0.0f, nullptr, alpha_ready_event, stream);
 }
 
 MAE_API int maeStepNv12Guided(MaeSession* s, const uint8_t* y_lo_dev, int64_t y_stride,
@@ -1345,12 +1211,9 @@ MAE_API int maeStepNv12Guided(MaeSession* s, const uint8_t* y_lo_dev, int64_t y_
 {
     if (!s || !y_lo_dev || !uv_lo_dev) return fail("Invalid NULL argument to maeStepNv12Guided");
     if (!s->started) return fail("maeStart() must be called before maeStepNv12Guided()");
-    if (s->preparedSlot >= 0) return fail("a frame was prepared; call maeStepGuided(NULL) to consume it");
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
-    s->ti += 1;
-    if (s->loadNv12ToSlot(0, y_lo_dev, y_stride, uv_lo_dev, uv_stride, color_space, stream) != 0) return -1;
-    if (!s->enc[0].execute(stream, {{"image", s->imageBuf[0].ptr}})) return -1;
-    return runStepFromEncodedSlot(s, 0, nullptr, rgba_hi_dev, out_h, out_w, eps, out_alpha_hi_dev, alpha_ready_event, stream);
+    if (s->loadNv12(y_lo_dev, y_stride, uv_lo_dev, uv_stride, color_space, stream) != 0) return -1;
+    return runStepFromImageBuf(s, nullptr, rgba_hi_dev, out_h, out_w, eps, out_alpha_hi_dev, alpha_ready_event, stream);
 }
 
 } // extern "C"

@@ -37,7 +37,6 @@ typedef struct MaeConfig {
     int device_id;         // CUDA device index (default 0)
     int enable_cuda_graph; // 1 = capture & replay CUDA graphs (default 1), 0 = eager enqueueV3
     int obj_mem_window;    // EMA window in memorize updates (default 200 = ~1000 frames; 0 = unbounded)
-    int enable_lookahead;  // 1 = allocate twin encoder context & lookahead stream for maePrepare* (default 0)
 } MaeConfig;
 
 //! Returns a default-initialized MaeConfig.
@@ -74,7 +73,7 @@ MAE_API int maeStart(
     void* cuda_stream);
 
 //! Processes one video frame on `cuda_stream` (all pointers are CUDA device pointers).
-//! - `image_dev`: device pointer in `layout`, or NULL to consume the frame queued by `maePrepare*()`.
+//! - `image_dev`: device pointer in `layout` (MAE_LAYOUT_PLANAR_RGB, MAE_LAYOUT_RGBA8, or MAE_LAYOUT_BGRA8).
 //! - `out_alpha_hw_dev`: device pointer for tight [height, width] FP32 alpha output (may be NULL).
 //! - `alpha_ready_event`: optional `cudaEvent_t` recorded immediately after `decode` + crop, BEFORE
 //!   `mask_encode` / `memorize` finish, enabling minimum-latency downstream compositing.
@@ -88,7 +87,6 @@ MAE_API int maeStep(
 
 //! Processes a lower-resolution frame (e.g. 1080p/1440p) and refines the alpha directly to high-res
 //! (e.g. 4K 3840x2160) via the fused single-pass 3x3 RGB-covariance Guided Filter (`maeGuidedUpsample4K`).
-//! `image_lo_dev` may be NULL to consume a frame queued by `maePrepare*()`.
 //! `rgba_hi_dev` must be packed [out_h, out_w, 4] uint8 RGBA8 in device memory.
 MAE_API int maeStepGuided(
     MaeSession* session,
@@ -101,17 +99,6 @@ MAE_API int maeStepGuided(
     float* out_alpha_hi_dev,
     void* alpha_ready_event,
     void* cuda_stream);
-
-//! Queues next-frame encoding asynchronously on the session's lookahead stream (requires
-//! `cfg.enable_lookahead = 1`), overlapping `encode(t+1)` with `mask_encode(t)`/`memorize(t)`.
-//! `producer_stream` may be NULL if `image_dev` is already ready in VRAM, or the CUDA stream that
-//! wrote `image_dev` (never pass the active matting stream or overlap is serialized).
-//! Follow with `maeStep(session, NULL, ...)` or `maeStepGuided(session, NULL, ...)`.
-MAE_API int maePrepare(
-    MaeSession* session,
-    const void* image_dev,
-    MaeImageLayout layout,
-    void* producer_stream);
 
 //! Initializes a sequence on frame 0 directly from GPU-resident 8-bit 4:2:0 NV12 planes.
 MAE_API int maeStartNv12(
@@ -153,16 +140,6 @@ MAE_API int maeStepNv12Guided(
     float* out_alpha_hi_dev,
     void* alpha_ready_event,
     void* cuda_stream);
-
-//! Queues next-frame encoding on the lookahead stream directly from GPU-resident NV12 planes.
-MAE_API int maePrepareNv12(
-    MaeSession* session,
-    const uint8_t* y_dev,
-    int64_t y_stride,
-    const uint8_t* uv_dev,
-    int64_t uv_stride,
-    MaeYuvColorSpace color_space,
-    void* producer_stream);
 
 //! Returns the last human-readable error message (thread-local).
 MAE_API const char* maeLastError(void);

@@ -6,7 +6,7 @@ Zero Python. Zero PyTorch. Static-shape CUDA Graph execution with a C ABI (`incl
 ## What is built
 
 - `mae_trt_plugin` (`dll`/`so`): TensorRT 10.x CUDA plugins (sparse memory refinement, coarse affinity, channel gates, alpha head, `kUnpackRgba4`, single-pass 3x3 RGB-covariance Guided 4K upsampler `maeGuidedUpsample4K`).
-- `mae_runtime` (`dll`/`so`): C ABI session runtime. Dynamically loads `nvinfer_10.dll` / `libnvinfer.so.10` at runtime (only TensorRT headers needed to compile). Supports planar RGB, GPU-resident `RGBA8`/`BGRA8`, direct GPU 8-bit 4:2:0 `NV12` (`maeStartNv12`/`maeStepNv12`/`maeStepNv12Guided`), optional dual-stream lookahead (`cfg.enable_lookahead = 1`, `maePrepare`/`maePrepareNv12`), `alpha_ready` CUDA event handoff prior to `mask_encode`/`memorize`, and bounded GPU EMA `obj_mem` decay for continuous streams.
+- `mae_runtime` (`dll`/`so`): C ABI session runtime. Dynamically loads `nvinfer_10.dll` / `libnvinfer.so.10` at runtime (only TensorRT headers needed to compile). Supports planar RGB, GPU-resident `RGBA8`/`BGRA8`, direct GPU 8-bit 4:2:0 `NV12` (`maeStartNv12`/`maeStepNv12`/`maeStepNv12Guided`), `alpha_ready` CUDA event handoff prior to `mask_encode`/`memorize`, and bounded GPU EMA `obj_mem` decay for continuous streams.
 - `mae_bench_cli`: standalone zero-copy GPU benchmark binary.
 
 ## Requirements
@@ -48,10 +48,6 @@ maeStepGuided(s, d_rgba_lo, MAE_LAYOUT_RGBA8, d_rgba_4k, 2160, 3840, 1e-3f,
 // Direct GPU NV12 (BT.709 / BT.601 limited or full range, zero RGBA intermediate):
 maeStartNv12(s, d_y0, y_stride, d_uv0, uv_stride, MAE_YUV_BT709_LIMITED, d_mask0, 10, d_alpha, stream);
 maeStepNv12(s, d_y, y_stride, d_uv, uv_stride, MAE_YUV_BT709_LIMITED, d_alpha, ev_alpha_ready, stream);
-
-// Optional dual-stream lookahead (cfg.enable_lookahead = 1; overlaps encode(t+1) with mask_encode(t)):
-maePrepare(s, d_rgba_next, MAE_LAYOUT_RGBA8, NULL);
-maeStep(s, NULL, MAE_LAYOUT_RGBA8, d_alpha, ev_alpha_ready, stream);
 
 maeDestroySession(s);
 ```
