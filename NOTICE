@@ -1,0 +1,9 @@
+matanyone-e-fast-cpp
+
+Copyright 2026 Yunus Seyhan Dede (C++17 runtime, C ABI, Blackwell/Guided4K CUDA kernels)
+
+Built for TensorRT engines exported from MatAnyone-E:
+- Upstream model & weights: Shuyun-Wang/MatAnyone-E (S-Lab License 1.0, Copyright 2023 S-Lab)
+- Base TensorRT ONNX exporter & plugin kernels: jonadshead/MatAnyone-E-Fast (S-Lab License 1.0)
+
+See LICENSE for terms governing non-commercial use and upstream attribution.
