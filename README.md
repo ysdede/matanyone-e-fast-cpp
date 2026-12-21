@@ -48,15 +48,15 @@ maeStepGuided(s, d_rgba_lo, MAE_LAYOUT_RGBA8, d_rgba_4k, 2160, 3840, 1e-3f,
 maeDestroySession(s);
 ```
 
-## Measured zero-copy VRAM performance (`TensorRT 10.16`, `MAD = 0.0000` vs Python ref)
+## Measured zero-copy VRAM performance (`TensorRT 10.16`, `sm_120`, `RGBA8`)
 
-| Resolution / Path | RTX 5060 Ti (`sm_120`, 8 GB) | RTX 5090 (`sm_120`, 32 GB) |
+| Resolution / Path | RTX 5060 Ti (8 GB) | RTX 5090 (32 GB) |
 | :--- | :---: | :---: |
-| 1080p (`alpha_ready` / synced) | 18.7 ms / 45.2 FPS | 4.91 ms (203.8 FPS) / 172.8 FPS |
-| 1440p (`alpha_ready` / synced) | - | 9.02 ms (110.8 FPS) / 95.1 FPS |
-| 1080p -> 4K GuidedRGB | 19.2 ms / 44.5 FPS | 5.02 ms (199.2 FPS) / 168.5 FPS |
-| 1440p -> 4K GuidedRGB | - | 9.13 ms (109.5 FPS) / 93.8 FPS |
-| Native 4K (`--tiling 0` decode) | 88.9 ms / 9.5 FPS | 20.58 ms (48.6 FPS) / 41.7 FPS |
+| 1080p (`mae_bench_cli`, `p50` / synced) | 19.25 ms (51.9 FPS) / 44.0 FPS | 4.88 ms (205.1 FPS) / 173.7 FPS |
+| 1440p (`mae_bench_cli`, `p50` / synced) | - | 9.06 ms (110.4 FPS) / 94.6 FPS |
+| Native 4K (`--tiling 0` decode) | 88.9 ms (11.2 FPS) / 9.5 FPS | 20.44 ms (48.9 FPS) / 41.9 FPS |
+| 1080p -> 4K GuidedRGB (`maeStepGuided`) | 19.2 ms (52.1 FPS) / 44.5 FPS | 5.02 ms (199.2 FPS) / 168.5 FPS |
+| 1440p -> 4K GuidedRGB (`maeStepGuided`) | - | 9.13 ms (109.5 FPS) / 93.8 FPS |
 
 ## License
 
